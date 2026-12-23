@@ -25,20 +25,22 @@ async function page_radiance_engine() {
   let html = '<h2>Radiance <span class="help">standalone inference engine (stilldeadcode/radiance)</span></h2>';
 
   if (!st.installed) {
-    html += `<div class="alert alert-warning">No <code>${escapeHtml(st.unit)}.service</code> on this node. The module expects the Radiance launcher's systemd unit (set <code>DASHBOARD_RADIANCE_ENGINE_UNIT</code> if yours is named differently). This is the standalone <code>stilldeadcode/radiance</code> engine; the vLLM fork has its own page, vLLM Radiance.</div>`;
+    html += `<div class="alert alert-warning">No <code>${escapeHtml(st.unit)}.service</code> on this node. The module looks for the Radiance launcher's systemd unit, <code>radiance-*.service</code> (set <code>DASHBOARD_RADIANCE_ENGINE_UNIT</code> if yours is named differently). This is the standalone <code>stilldeadcode/radiance</code> engine; the vLLM fork has its own page, vLLM Radiance.</div>`;
     el.innerHTML = html; return;
   }
   const su = st.startup || {}, m = st.stats || {}, conflicts = st.conflicts || [];
   const activeConflicts = conflicts.filter(c => c.active).map(c => c.unit);
   const warm = Math.max(1, Math.round(st.warm_start_s / 60));
   const budget = su.budget || {};
+  const siblings = (st.units || []).filter(u => u !== st.unit);
 
   // ── Unit card
   html += `<div class="card"><h3>Unit <code>${escapeHtml(st.unit)}.service</code> ${reStateBadge(st)}</h3>
     <table class="table kv"><tbody>
       <tr><td>Since</td><td>${escapeHtml(st.since || '—')}${st.nrestarts ? ` · <span class="status-badge yellow">${st.nrestarts} systemd restart(s)</span>` : ''}</td></tr>
       <tr><td>Container</td><td><code>${escapeHtml(st.container)}</code> · port ${st.port}${st.gpus ? ` · GPUs ${escapeHtml(st.gpus)}` : ''}${st.tp ? ` · TP=${st.tp}` : ''}${st.image ? ` · <code>${escapeHtml(st.image)}</code>` : ''}</td></tr>
-      ${conflicts.map(c => `<tr><td>${escapeHtml(c.unit)}</td><td>${c.present ? `${c.active ? '<span class="status-badge red">running</span>' : '<span class="status-badge gray">stopped</span>'} · ${c.enabled ? '<strong>enabled at boot</strong>' : 'disabled at boot'} — conflicts with this unit (same GPUs)` : 'not installed'}</td></tr>`).join('')}
+      ${conflicts.map(c => `<tr><td>${escapeHtml(c.unit)}</td><td>${c.present ? `${c.active ? '<span class="status-badge red">running</span>' : '<span class="status-badge gray">stopped</span>'} · ${c.enabled ? '<strong>enabled at boot</strong>' : 'disabled at boot'} — conflicts with this unit (same GPUs)${admin && siblings.includes(c.unit) ? ` <button class="btn btn-sm btn-outline" data-unit="${escapeHtml(c.unit)}" onclick="reAction('start', this.dataset.unit)" title="Another Radiance launcher on this node. Starting it stops ${escapeHtml(st.unit)} (Conflicts=).">Switch to this</button>` : ''}` : 'not installed'}</td></tr>`).join('')}
+      ${siblings.length ? `<tr><td>Following</td><td class="help">${siblings.length + 1} Radiance units on this node (${escapeHtml((st.units || []).join(', '))}). This page shows the running one, else the one enabled at boot.</td></tr>` : ''}
     </tbody></table>
     ${admin ? `<div class="toolbar">
       ${st.running
@@ -124,12 +126,12 @@ async function reFillSpark(unit) {
   } catch (e) { /* history off or empty */ }
 }
 
-async function reAction(action) {
-  const warn = { stop: 'Stop the Radiance server? Clients on this node lose the inference API until it is started again.',
+async function reAction(action, unit) {
+  const warn = unit ? `Start ${unit}? The Radiance unit that is running now is stopped first (same GPUs); loading the other model takes a minute or two and in-flight requests are dropped.` : { stop: 'Stop the Radiance server? Clients on this node lose the inference API until it is started again.',
                  restart: 'Restart the server now? Reloading the weights into VRAM takes a minute or two; in-flight requests are dropped.' }[action];
   if (warn && !confirm(warn)) return;
   try {
-    const r = await API.post('/api/radiance_engine/action', { action });
+    const r = await API.post('/api/radiance_engine/action', unit ? { action, unit } : { action });
     if (r && r.note) alert(r.note);
   } catch (e) { alert(e.message); }
   page_radiance_engine();

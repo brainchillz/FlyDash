@@ -52,6 +52,8 @@ class Fake:
         self.show, self.models, self.stats, self.log = SHOW, MODELS, STATS, LOG
         self.others = {u: OTHER_SHOW % u for u in ('vllm-qwen', 'llama-server', 'affinity-deepseek')}
         self.calls = []
+        self.unit_files = 'radiance-flashnext.service enabled enabled\n'
+        self.is_active = None
 
     def run(self, args, input_data=None, no_sudo=False, timeout=120):
         self.calls.append(list(args))
@@ -61,6 +63,13 @@ class Fake:
                 return (self.show, '', 0) if self.show else ('', 'not found', 1)
             if unit in self.others:
                 return (self.others[unit], '', 0) if self.others[unit] else ('', 'not found', 1)
+            if unit in getattr(self, 'siblings', {}):
+                return self.siblings[unit], '', 0
+        if args[:2] == ['systemctl', 'list-unit-files']:
+            assert args[2] == 'radiance-*.service'
+            return self.unit_files, '', 0
+        if args[:2] == ['systemctl', 'is-active']:
+            return self.is_active, '', 3
         if args[0] == 'journalctl':
             return '2026-10-24T05:14:12+0000 node run.sh[1]: I device: AQL backend, 4 device(s)\n', '', 0
         raise AssertionError('unexpected run %r' % (args,))
@@ -441,3 +450,64 @@ def test_status_2x_inactive_and_summary(fake2):
     st = fake2.client.get('/api/radiance_engine').get_json()
     assert st['config_file'] == '/radiance.yaml' and st['named_args'] == [] and st['settings_from'] is None
     assert st['config_host_path'] is None and st['other_args'] == {}
+
+
+# ─── Several launcher units on one node (one per model) ───────────────
+
+def test_parse_unit_files():
+    text = ('radiance-nano.service      enabled  enabled\n'
+            'radiance-flashnext.service disabled enabled\n'
+            'radiance-x@.service        static   -\n'
+            'radiance-old.service       masked   enabled\n'
+            'radiance-link.service      alias    -\n')
+    assert re_.parse_unit_files(text) == [('radiance-flashnext', 'disabled'), ('radiance-nano', 'enabled')]
+    assert re_.parse_unit_files('') == []
+
+
+def _two_units(fake, files, active):
+    fake.unit_files = files
+    fake.is_active = active
+    fake.siblings = {'radiance-nano': _show_text(Id='radiance-nano.service',
+                                                  Conflicts='radiance-flashnext.service llama-server.service')}
+    fake.others['radiance-flashnext'] = OTHER_SHOW % 'radiance-flashnext'
+
+
+def test_follows_the_running_unit(fake):
+    # the real case: the default-named unit is stopped and disabled, a sibling serves
+    _two_units(fake, 'radiance-flashnext.service disabled enabled\nradiance-nano.service enabled enabled\n',
+               'inactive\nactive\n')
+    fake.show = _show_text(ActiveState='inactive', SubState='dead', UnitFileState='disabled')
+    st = fake.client.get('/api/radiance_engine').get_json()
+    assert st['unit'] == 'radiance-nano' and st['running'] and st['enabled']
+    assert st['units'] == ['radiance-flashnext', 'radiance-nano'] and st['unit_pinned'] is False
+    assert re_._engine_summary()['unit'] == 'radiance-nano'
+
+
+def test_unit_choice_when_none_runs(fake):
+    both = 'radiance-flashnext.service %s enabled\nradiance-nano.service %s enabled\n'
+    _two_units(fake, both % ('disabled', 'enabled'), 'inactive\ninactive\n')
+    assert re_._unit() == 'radiance-nano'                       # enabled at boot
+    _two_units(fake, both % ('disabled', 'disabled'), 'inactive\nfailed\n')
+    assert re_._unit() == 'radiance-flashnext'                  # neither: the historical default
+    _two_units(fake, 'radiance-b.service disabled enabled\nradiance-a.service disabled enabled\n', 'inactive\ninactive\n')
+    assert re_._unit() == 'radiance-a'
+    fake.unit_files = ''
+    assert re_._unit() == 'radiance-flashnext'                  # nothing installed: "not found" names the default
+
+
+def test_env_var_pins_the_unit(fake, monkeypatch):
+    monkeypatch.setattr(re_, 'ENGINE_UNIT', 'radiance-flashnext.service')
+    st = re_._base_status()
+    assert st['unit'] == 'radiance-flashnext' and st['unit_pinned'] and st['units'] == ['radiance-flashnext']
+    assert not any(c[:2] == ['systemctl', 'list-unit-files'] for c in fake.calls)
+
+
+def test_action_on_a_sibling_unit(fake):
+    _two_units(fake, 'radiance-flashnext.service enabled enabled\nradiance-nano.service disabled enabled\n',
+               'active\ninactive\n')
+    fake.others['radiance-flashnext'] = (OTHER_SHOW % 'radiance-flashnext').replace('=inactive', '=active')
+    r = fake.client.post('/api/radiance_engine/action', json={'action': 'start', 'unit': 'radiance-nano'}).get_json()
+    assert r['success'] and r['unit'] == 'radiance-nano' and 'radiance-flashnext was stopped' in r['note']
+    assert ['systemctl', 'start', 'radiance-nano.service'] in fake.calls
+    for bad in ('sshd', 'radiance-nope', ['radiance-nano'], '-x'):
+        assert fake.client.post('/api/radiance_engine/action', json={'action': 'stop', 'unit': bad}).status_code == 400

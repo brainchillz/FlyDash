@@ -390,7 +390,7 @@ def _probe_radiance_engine():
                   for d in ('/etc/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system'))
     return [_c('radiance_engine', 'radiance_engine:unit', 'Radiance Engine unit %s.service' % unit,
                'ok' if present else 'warn', 'present' if present else 'not found on this node',
-               '' if present else 'install the Radiance launcher unit, or set DASHBOARD_RADIANCE_ENGINE_UNIT')]
+               '' if present else 'install a Radiance launcher unit (radiance-*.service), or set DASHBOARD_RADIANCE_ENGINE_UNIT')]
 
 
 _MODULE_PROBES = {'dnsmasq': _probe_dnsmasq, 'llamacpp': _probe_llama_backup,

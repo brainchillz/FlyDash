@@ -15,6 +15,13 @@ the foreground with the engine's flags on the ExecStart line and the
 launcher's GPUS / NAME / IMAGE as `Environment=`; `Conflicts=` on whatever
 else wants the cards.
 
+One unit PER MODEL (4.2.2): a node may carry several `radiance-*.service`
+launchers that `Conflicts=` each other (same cards, same port) — switching
+model is starting the other unit. Unless the env var pins one, the module
+FOLLOWS the node: the running `radiance-*` unit, else the one enabled at
+boot, else `radiance-flashnext`, else the first by name. Watching one fixed
+name reported "inactive (dead), not at boot" beside a serving engine.
+
 Radiance 2.x (4.1.1): the server takes only `--config FILE`, a YAML file
 the launcher mounts into the container, so ExecStart no longer carries the
 settings. The module does not read or parse that file. The engine prints a
@@ -59,7 +66,9 @@ from .affinity import parse_exec_argv, parse_args, parse_conflicts
 
 bp = Blueprint('radiance_engine', __name__)
 
-ENGINE_UNIT = os.environ.get('DASHBOARD_RADIANCE_ENGINE_UNIT', 'radiance-flashnext')
+ENGINE_UNIT = os.environ.get('DASHBOARD_RADIANCE_ENGINE_UNIT', '')      # '' = follow the node's radiance-* units
+DEFAULT_UNIT = 'radiance-flashnext'
+UNIT_GLOB = 'radiance-*.service'
 ENGINE_URL = os.environ.get('DASHBOARD_RADIANCE_ENGINE_URL', '')        # '' = http://127.0.0.1:<--port>
 DEFAULT_PORT = 8300
 DEFAULT_NAME = 'radiance-tp4'            # run.sh's NAME default
@@ -314,9 +323,56 @@ def parse_stats(text):
 
 # ─── Node state ───────────────────────────────────────────────────────
 
-def _unit():
+def _pinned():
+    """The unit named by DASHBOARD_RADIANCE_ENGINE_UNIT, or None."""
     u = ENGINE_UNIT[:-8] if ENGINE_UNIT.endswith('.service') else ENGINE_UNIT
-    return u if RE_SERVICE.match(u) else 'radiance-flashnext'
+    return u if u and RE_SERVICE.match(u) else None
+
+
+def parse_unit_files(text):
+    """`systemctl list-unit-files --no-legend` → [(name, state)], plain
+    (not template, not alias-only) `.service` files, by name."""
+    out = []
+    for line in (text or '').splitlines():
+        f = line.split()
+        if len(f) < 2 or not f[0].endswith('.service'):
+            continue
+        name = f[0][:-8]
+        if '@' in name or not RE_SERVICE.match(name) or f[1] in ('alias', 'masked'):
+            continue
+        out.append((name, f[1]))
+    return sorted(set(out))
+
+
+def _units():
+    """Every Radiance launcher unit on this node: [{unit, active, state,
+    enabled, selected}], `selected` on the one the module reports on. A
+    pinned unit is the whole list."""
+    pin = _pinned()
+    if pin:
+        return [{'unit': pin, 'selected': True}]
+    out, _e, rc = run(['systemctl', 'list-unit-files', UNIT_GLOB, '--no-legend', '--no-pager', '--plain'])
+    files = parse_unit_files(out) if rc == 0 else []
+    if not files:
+        return [{'unit': DEFAULT_UNIT, 'selected': True}]
+    units = [{'unit': n, 'enabled': state == 'enabled', 'state': '', 'active': False, 'selected': False}
+             for n, state in files]
+    if len(units) > 1:
+        out, _e, _rc = run(['systemctl', 'is-active'] + [u['unit'] + '.service' for u in units])
+        states = (out or '').split()                # one word per unit, in argument order; rc != 0 when any is down
+        if len(states) == len(units):
+            for u, state in zip(units, states):
+                u['state'], u['active'] = state, state in ('active', 'activating', 'reloading')
+    pick = (next((u for u in units if u['active']), None)
+            or next((u for u in units if u['enabled']), None)
+            or next((u for u in units if u['unit'] == DEFAULT_UNIT), None)
+            or units[0])
+    pick['selected'] = True
+    return units
+
+
+def _unit(units=None):
+    return next(u['unit'] for u in (units or _units()) if u['selected'])
 
 
 def _show(unit):
@@ -369,8 +425,10 @@ def _config_host_path(name, dest):
 
 
 def _base_status(full=False):
-    unit = _unit()
-    st = {'unit': unit, 'installed': False, 'active': 'unknown', 'sub': '', 'enabled': None,
+    units = _units()
+    unit = _unit(units)
+    st = {'unit': unit, 'unit_pinned': bool(_pinned()),
+          'units': [u['unit'] for u in units], 'installed': False, 'active': 'unknown', 'sub': '', 'enabled': None,
           'running': False, 'nrestarts': 0, 'since': '', 'pid': 0, 'fragment': '',
           'env': {}, 'args': {}, 'argv': [], 'port': DEFAULT_PORT, 'container': DEFAULT_NAME,
           'url': ENGINE_URL or None, 'models': [], 'ready': False, 'conflicts': [],
@@ -457,7 +515,12 @@ def radiance_engine_action():
     action = data.get('action', '')
     if action not in UNIT_ACTIONS:
         return err('Unknown action')
-    unit = _unit()
+    units = _units()
+    unit = _unit(units)
+    if data.get('unit') not in (None, ''):          # a sibling launcher: starting it IS switching model
+        unit = data['unit']
+        if not isinstance(unit, str) or unit not in [u['unit'] for u in units]:
+            return err('Not a Radiance unit on this node')
     s = _show(unit)
     if not s or s.get('LoadState') != 'loaded':
         return err('unit %s.service not found on this node' % unit, 404)
@@ -466,6 +529,7 @@ def radiance_engine_action():
         stopped = [c['unit'] for c in _conflict_states(parse_conflicts(s.get('Conflicts', ''))) if c['active']]
     res = dict(run_safe(['systemctl', action, unit + '.service']))
     res['action'] = action
+    res['unit'] = unit
     if stopped and res.get('success'):
         res['note'] = '%s was stopped (Conflicts=) — the cards now belong to Radiance' % ', '.join(stopped)
     if action in ('start', 'restart') and res.get('success'):
